@@ -18,6 +18,7 @@
     const MAX_PAGED_IMAGES = 2;
     const IMAGE_SCOPES = ['main img', '[role="main"] img', 'article img', 'img'];
     const DISALLOWED_DESCENDANTS = 'header, nav, footer, form, textarea, [id*="comment" i], [class*="comment" i]';
+    const CHROME_ANCESTORS = 'header, nav, footer, aside, form, [id*="comment" i], [class*="comment" i]';
 
     function readEnabled() {
         try {
@@ -36,6 +37,7 @@
     }
 
     let isEnabled = readEnabled();
+    let isDisabledForMode = false;
     let savedScrollY = null;
     let rafId = null;
     let activeContainer = null;
@@ -160,12 +162,27 @@
       opacity: 0.85;
     }
 
-    #wc-fit-toggle-btn[data-state="waiting"],
-    #wc-fit-toggle-btn[data-state="long-strip"] {
+    #wc-fit-toggle-btn[data-state="waiting"] {
       background: rgba(245, 158, 11, 0.9);
       color: #451a03;
       border-color: rgba(251, 191, 36, 0.9);
       opacity: 0.9;
+    }
+
+    #wc-fit-toggle-btn:disabled,
+    #wc-fit-toggle-btn[data-state="long-strip"] {
+      background: rgba(63, 63, 70, 0.85);
+      color: #d4d4d8;
+      border-color: rgba(161, 161, 170, 0.45);
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+
+    #wc-fit-toggle-btn:disabled:hover,
+    #wc-fit-toggle-btn[data-state="long-strip"]:hover {
+      opacity: 0.75;
+      background: rgba(63, 63, 70, 0.85);
+      transform: none;
     }
   `;
     (document.head || document.documentElement).appendChild(style);
@@ -254,7 +271,8 @@
         }
 
         const pageImages = allPageImgs.filter((img) => container.contains(img));
-        if (pageImages.length > MAX_PAGED_IMAGES) {
+        const readerScopeImages = allPageImgs.filter((img) => !img.closest(CHROME_ANCESTORS));
+        if (pageImages.length > MAX_PAGED_IMAGES || readerScopeImages.length > MAX_PAGED_IMAGES) {
             return { status: 'long-strip', container: null, pageImages: [] };
         }
 
@@ -304,6 +322,20 @@
     }
 
     function updateButton(state) {
+        if (state === 'long-strip') {
+            btn.disabled = true;
+            btn.setAttribute('aria-disabled', 'true');
+            btn.setAttribute('aria-pressed', 'false');
+            btn.classList.remove('active');
+            btn.dataset.state = 'long-strip';
+            btn.textContent = 'Fit Viewport: Paged Only';
+            btn.title = 'Disabled in webtoon / long-strip scroll mode';
+            return;
+        }
+
+        btn.disabled = false;
+        btn.removeAttribute('aria-disabled');
+        btn.removeAttribute('title');
         btn.setAttribute('aria-pressed', String(isEnabled));
         btn.classList.toggle('active', isEnabled && state === 'active');
 
@@ -313,9 +345,6 @@
         } else if (state === 'active') {
             btn.dataset.state = 'active';
             btn.textContent = 'Fit Viewport: ON (F)';
-        } else if (state === 'long-strip') {
-            btn.dataset.state = 'long-strip';
-            btn.textContent = 'Fit Viewport: Paged Only (F)';
         } else {
             btn.dataset.state = 'waiting';
             btn.textContent = 'Fit Viewport: Waiting… (F)';
@@ -323,13 +352,26 @@
     }
 
     function markReader() {
+        const { status, container, pageImages } = findReaderState();
+        if (status === 'long-strip') {
+            isDisabledForMode = true;
+            clearMarkedElements();
+            document.documentElement.classList.remove('wc-fit-mode');
+            document.body.classList.remove('wc-fit-mode');
+            updateButton('long-strip');
+            return;
+        }
+
+        isDisabledForMode = false;
+        document.documentElement.classList.toggle('wc-fit-mode', isEnabled);
+        document.body.classList.toggle('wc-fit-mode', isEnabled);
+
         if (!isEnabled) {
             clearMarkedElements();
             updateButton('off');
             return;
         }
 
-        const { status, container, pageImages } = findReaderState();
         if (status !== 'active' || !container) {
             clearMarkedElements();
             updateButton(status);
@@ -372,19 +414,17 @@
     }
 
     function scheduleMarkReader() {
-        if (!isEnabled || rafId !== null) return;
+        if (rafId !== null) return;
         rafId = window.requestAnimationFrame(() => {
             rafId = null;
-            if (isEnabled) markReader();
+            markReader();
         });
     }
 
     function applyState({ restoreScroll = false } = {}) {
-        document.documentElement.classList.toggle('wc-fit-mode', isEnabled);
-        document.body.classList.toggle('wc-fit-mode', isEnabled);
         markReader();
 
-        if (isEnabled && activeContainer) {
+        if (!isDisabledForMode && isEnabled && activeContainer) {
             window.scrollTo(0, 0);
         } else if (restoreScroll && savedScrollY !== null) {
             const targetY = savedScrollY;
@@ -394,7 +434,7 @@
     }
 
     function setEnabled(nextState) {
-        if (nextState === isEnabled) return;
+        if (isDisabledForMode || nextState === isEnabled) return;
         if (nextState) {
             savedScrollY = window.scrollY;
         }
@@ -404,16 +444,18 @@
     }
 
     function toggleFit() {
+        if (isDisabledForMode) return;
         setEnabled(!isEnabled);
     }
 
     btn.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (isDisabledForMode) return;
         toggleFit();
     });
 
     window.addEventListener('keydown', (e) => {
-        if (e.repeat) return;
+        if (e.repeat || isDisabledForMode) return;
 
         const target = e.target;
         if (target instanceof Element) {
@@ -437,14 +479,13 @@
 
     // Catch images finishing load (load doesn't bubble, so use capture phase)
     document.addEventListener('load', (e) => {
-        if (isEnabled && e.target instanceof HTMLImageElement) {
+        if (e.target instanceof HTMLImageElement) {
             scheduleMarkReader();
         }
     }, true);
 
     // Catch HTMX page swaps and DOM changes (throttled via requestAnimationFrame)
     const observer = new MutationObserver((mutations) => {
-        if (!isEnabled) return;
         const hasExternalMutation = mutations.some((m) => m.target !== btn && !btn.contains(m.target));
         if (hasExternalMutation) {
             scheduleMarkReader();

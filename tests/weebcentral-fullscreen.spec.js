@@ -295,7 +295,7 @@ test('falls back when <main> is missing and avoids sections containing <nav>', a
     expect(result.innerActive).toBe(true);
 });
 
-test('detects long-strip chapters and avoids compressing pages horizontally', async ({ page }) => {
+test('disables feature in webtoon/long-strip chapters and blocks toggling', async ({ page }) => {
     const p = (label) => svgPage(800, 1200, '#64748b', label);
     await setupPage(page, `
         <main>
@@ -308,12 +308,101 @@ test('detects long-strip chapters and avoids compressing pages horizontally', as
     `, { enabled: true });
 
     const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toBeDisabled();
+    await expect(btn).toHaveAttribute('aria-disabled', 'true');
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
     await expect(btn).toHaveAttribute('data-state', 'long-strip');
-    await expect(btn).toContainText('Paged Only');
-    const isActive = await page.evaluate(() =>
-        document.querySelector('#strip-reader').classList.contains('wc-fit-active-reader'),
-    );
-    expect(isActive).toBe(false);
+    await expect(btn).toHaveText('Fit Viewport: Paged Only');
+
+    const state = await page.evaluate(() => ({
+        readerActive: document.querySelector('#strip-reader').classList.contains('wc-fit-active-reader'),
+        htmlFitMode: document.documentElement.classList.contains('wc-fit-mode'),
+        bodyFitMode: document.body.classList.contains('wc-fit-mode'),
+        bodyOverflow: getComputedStyle(document.body).overflow,
+    }));
+    expect(state).toEqual({
+        readerActive: false,
+        htmlFitMode: false,
+        bodyFitMode: false,
+        bodyOverflow: 'visible',
+    });
+
+    // Keyboard toggle is ignored while disabled
+    await page.keyboard.press('f');
+    await expect(btn).toBeDisabled();
+    await expect(btn).toHaveAttribute('data-state', 'long-strip');
+    const saved = await page.evaluate(() => window.localStorage.getItem('wc_fit_viewport_enabled'));
+    expect(saved).toBe('true');
+});
+
+test('disables feature when long-strip pages are wrapped in separate sections', async ({ page }) => {
+    const p = (label) => svgPage(800, 1200, '#475569', label);
+    await setupPage(page, `
+        <main>
+            <section id="s1"><img src="${p('1')}" width="800" height="1200" alt="1"></section>
+            <section id="s2"><img src="${p('2')}" width="800" height="1200" alt="2"></section>
+            <section id="s3"><img src="${p('3')}" width="800" height="1200" alt="3"></section>
+        </main>
+    `, { enabled: false });
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toBeDisabled();
+    await expect(btn).toHaveAttribute('data-state', 'long-strip');
+    const anyActive = await page.evaluate(() => document.querySelectorAll('.wc-fit-active-reader').length);
+    expect(anyActive).toBe(0);
+});
+
+test('re-enables when switching from long-strip to paged mode and disables again on switch back', async ({ page }) => {
+    const p = (label) => svgPage(800, 1200, '#2563eb', label);
+    await setupPage(page, `
+        <main id="host">
+            <section id="strip">
+                <img src="${p('1')}" width="800" height="1200" alt="1">
+                <img src="${p('2')}" width="800" height="1200" alt="2">
+                <img src="${p('3')}" width="800" height="1200" alt="3">
+            </section>
+        </main>
+    `, { enabled: false });
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toBeDisabled();
+    await expect(btn).toHaveAttribute('data-state', 'long-strip');
+
+    // Switch to single-page mode
+    await page.evaluate(async (url) => {
+        const host = document.querySelector('#host');
+        host.innerHTML = `<section id="single"><img src="${url}" width="800" height="1200" alt="1"></section>`;
+        const img = host.querySelector('img');
+        if (!img.complete) await new Promise((res) => { img.onload = res; });
+        document.dispatchEvent(new Event('htmx:afterSettle'));
+    }, p('1'));
+
+    await expect(btn).toBeEnabled();
+    await expect(btn).toHaveAttribute('data-state', 'off');
+    await btn.click();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await expect(page.locator('#single')).toHaveClass(/wc-fit-active-reader/);
+
+    // Switch back to long-strip while enabled -> feature disables without clearing saved preference
+    await page.evaluate(async (url) => {
+        const host = document.querySelector('#host');
+        host.innerHTML = `
+            <section id="strip-2">
+                <img src="${url}" width="800" height="1200" alt="1">
+                <img src="${url}" width="800" height="1200" alt="2">
+                <img src="${url}" width="800" height="1200" alt="3">
+            </section>
+        `;
+        await Promise.all(Array.from(host.querySelectorAll('img')).map((img) =>
+            img.complete ? Promise.resolve() : new Promise((res) => { img.onload = res; }),
+        ));
+        document.dispatchEvent(new Event('htmx:afterSettle'));
+    }, p('2'));
+
+    await expect(btn).toBeDisabled();
+    await expect(btn).toHaveAttribute('data-state', 'long-strip');
+    const saved = await page.evaluate(() => window.localStorage.getItem('wc_fit_viewport_enabled'));
+    expect(saved).toBe('true');
 });
 
 test('updates on HTMX swap and clears stale state when reader disappears', async ({ page }) => {
