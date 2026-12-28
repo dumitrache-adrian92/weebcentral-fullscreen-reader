@@ -559,3 +559,260 @@ test('always starts off on load even if localStorage has a previous true value',
     await expect(btn).toHaveAttribute('aria-pressed', 'false');
     await expect(btn).toHaveAttribute('data-state', 'off');
 });
+
+test('updates fit state when switching pages via class="hidden" inside the same section', async ({ page }) => {
+    const p1 = svgPage(800, 1200, '#2563eb', 'P1');
+    const p2 = svgPage(800, 1200, '#16a34a', 'P2');
+    const p3 = svgPage(800, 1200, '#db2777', 'P3');
+
+    await setupPage(page, `
+        <style>.hidden { display: none; }</style>
+        <main>
+            <section id="reader">
+                <img id="p1" src="${p1}" width="800" height="1200" alt="Page 1">
+                <img id="p2" src="${p2}" width="800" height="1200" class="hidden" alt="Page 2">
+                <img id="p3" src="${p3}" width="800" height="1200" class="hidden" alt="Page 3">
+            </section>
+        </main>
+    `, { enabled: true });
+
+    await expect(page.locator('#p1')).toHaveClass(/wc-fit-page-img/);
+    await expect(page.locator('#p2')).not.toHaveClass(/wc-fit-page-img/);
+
+    // Flip to page 2 by toggling Tailwind-style hidden class
+    await page.evaluate(() => {
+        document.querySelector('#p1').classList.add('hidden');
+        document.querySelector('#p2').classList.remove('hidden');
+    });
+
+    await expect(page.locator('#p1')).not.toHaveClass(/wc-fit-page-img/);
+    await expect(page.locator('#p2')).toHaveClass(/wc-fit-page-img/);
+    await expect(page.locator('#reader')).not.toHaveClass(/wc-fit-double/);
+
+    const p2Rect = await page.locator('#p2').boundingBox();
+    expect(Math.round(p2Rect.height)).toBe(720);
+    expect(Math.round(p2Rect.width)).toBe(480);
+
+    // Flip to double-page spread (p2 + p3)
+    await page.evaluate(() => {
+        document.querySelector('#p3').classList.remove('hidden');
+    });
+    await expect(page.locator('#reader')).toHaveClass(/wc-fit-double/);
+    await expect(page.locator('#p2')).toHaveClass(/wc-fit-page-img/);
+    await expect(page.locator('#p3')).toHaveClass(/wc-fit-page-img/);
+});
+
+test('moves active reader when switching pages via display:none on separate wrapper divs', async ({ page }) => {
+    const p1 = svgPage(800, 1200, '#2563eb', 'W1');
+    const p2 = svgPage(800, 1200, '#ea580c', 'W2');
+
+    await setupPage(page, `
+        <main>
+            <section id="reader">
+                <nav><button type="button">Page 1 / 2</button></nav>
+                <div id="w1"><img id="p1" src="${p1}" width="800" height="1200" alt="Page 1"></div>
+                <div id="w2" style="display: none;"><img id="p2" src="${p2}" width="800" height="1200" alt="Page 2"></div>
+            </section>
+        </main>
+    `, { enabled: true });
+
+    await expect(page.locator('#w1')).toHaveClass(/wc-fit-active-reader/);
+    await expect(page.locator('#w2')).not.toHaveClass(/wc-fit-active-reader/);
+
+    // Site hides #w1 and reveals #w2
+    await page.evaluate(() => {
+        document.querySelector('#w1').style.display = 'none';
+        document.querySelector('#w2').style.display = '';
+    });
+
+    await expect(page.locator('#w1')).not.toHaveClass(/wc-fit-active-reader/);
+    await expect(page.locator('#w2')).toHaveClass(/wc-fit-active-reader/);
+    await expect(page.locator('#p2')).toHaveClass(/wc-fit-page-img/);
+
+    const centerHitId = await page.evaluate(() =>
+        document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2)?.id,
+    );
+    expect(centerHitId).toBe('p2');
+});
+
+test('ignores opacity-0 preloaded images so they do not trigger long-strip mode', async ({ page }) => {
+    const p = (label) => svgPage(800, 1200, '#0ea5e9', label);
+    await setupPage(page, `
+        <main>
+            <section id="reader">
+                <img id="p1" src="${p('1')}" width="800" height="1200" alt="1">
+                <img id="preload-1" src="${p('2')}" width="800" height="1200" style="opacity: 0; position: fixed;" alt="2">
+                <img id="preload-2" src="${p('3')}" width="800" height="1200" style="opacity: 0; position: fixed;" alt="3">
+            </section>
+        </main>
+    `, { enabled: false });
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toBeVisible();
+    await expect(btn).toHaveAttribute('data-state', 'off');
+    await btn.click();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await expect(page.locator('#reader')).not.toHaveClass(/wc-fit-double/);
+    await expect(page.locator('#p1')).toHaveClass(/wc-fit-page-img/);
+    await expect(page.locator('#preload-1')).not.toHaveClass(/wc-fit-page-img/);
+});
+
+test('carries fit state across chapter-to-chapter navigation only, not reload or series entry', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#4f46e5', 'CH');
+    const pages = {
+        'https://weebcentral.com/series/test-series': '<main><a id="start-ch" href="/chapters/ch-1">Start</a></main>',
+        'https://weebcentral.com/chapters/ch-1': `
+            <main>
+                <section id="reader">
+                    <img src="${imgUrl}" width="800" height="1200" alt="Page">
+                    <a id="next-ch" href="/chapters/ch-2" style="color: white; margin-left: 16px;">Next</a>
+                </section>
+            </main>
+        `,
+        'https://weebcentral.com/chapters/ch-2': `
+            <main>
+                <section id="reader">
+                    <img src="${imgUrl}" width="800" height="1200" alt="Page">
+                    <a id="next-ch" href="/chapters/ch-3" style="color: white; margin-left: 16px;">Next</a>
+                </section>
+            </main>
+        `,
+        'https://weebcentral.com/chapters/ch-3': `
+            <main>
+                <section id="reader"><img src="${imgUrl}" width="800" height="1200" alt="Page"></section>
+            </main>
+        `,
+    };
+
+    await page.route('https://weebcentral.com/**', (route) => {
+        const body = pages[route.request().url()];
+        if (body) {
+            route.fulfill({
+                status: 200,
+                contentType: 'text/html; charset=utf-8',
+                body: `<!doctype html><html><head><meta charset="utf-8"></head><body>${body}</body></html>`,
+            });
+        } else {
+            route.abort();
+        }
+    });
+
+    async function loadScript() {
+        await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+        await page.addScriptTag({ path: SCRIPT_PATH });
+    }
+
+    // 1. Opening ch-1 from series page starts OFF even if a stale handoff exists
+    await page.goto('https://weebcentral.com/series/test-series', { waitUntil: 'load' });
+    await page.evaluate(() => {
+        window.sessionStorage.setItem(
+            'wc_fit_viewport_chapter_handoff',
+            JSON.stringify({ from: '/chapters/ch-99' }),
+        );
+    });
+    await Promise.all([
+        page.waitForURL('https://weebcentral.com/chapters/ch-1'),
+        page.locator('#start-ch').click(),
+    ]);
+    await loadScript();
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toHaveAttribute('data-state', 'off');
+
+    // 2. Enabling on ch-1 and navigating to ch-2 via link sticks ON
+    await btn.click();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await Promise.all([
+        page.waitForURL('https://weebcentral.com/chapters/ch-2'),
+        page.locator('#next-ch').click(),
+    ]);
+    await loadScript();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await expect(page.locator('#reader')).toHaveClass(/wc-fit-active-reader/);
+
+    // 3. Reloading ch-2 resets to OFF
+    await page.reload({ waitUntil: 'load' });
+    await loadScript();
+    await expect(btn).toHaveAttribute('data-state', 'off');
+
+    // 4. Enabling on ch-2 and navigating to ch-3 via JS (referrer only) sticks ON
+    await btn.click();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await Promise.all([
+        page.waitForURL('https://weebcentral.com/chapters/ch-3'),
+        page.evaluate(() => {
+            window.location.href = '/chapters/ch-3';
+        }),
+    ]);
+    await loadScript();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+});
+
+test('does not carry fit state to next chapter after turning it off', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#0f766e', 'OFF');
+    await page.route('https://weebcentral.com/chapters/**', (route) => {
+        route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><meta charset="utf-8"></head><body>
+                <main>
+                    <a id="next-ch" href="/chapters/ch-b">Next</a>
+                    <section id="reader"><img src="${imgUrl}" width="800" height="1200" alt="Page"></section>
+                </main>
+            </body></html>`,
+        });
+    });
+
+    await page.goto('https://weebcentral.com/chapters/ch-a', { waitUntil: 'load' });
+    await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+    await page.addScriptTag({ path: SCRIPT_PATH });
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await btn.click();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await btn.click();
+    await expect(btn).toHaveAttribute('data-state', 'off');
+
+    await Promise.all([
+        page.waitForURL('https://weebcentral.com/chapters/ch-b'),
+        page.locator('#next-ch').click(),
+    ]);
+    await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+    await page.addScriptTag({ path: SCRIPT_PATH });
+
+    await expect(btn).toHaveAttribute('data-state', 'off');
+});
+
+test('carries fit state across chapter navigation when referrer is stripped (link fallback)', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#7c3aed', 'NOREF');
+    await page.route('https://weebcentral.com/chapters/**', (route) => {
+        route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><meta charset="utf-8"></head><body>
+                <main>
+                    <section id="reader">
+                        <img src="${imgUrl}" width="800" height="1200" alt="Page">
+                        <a id="next-ch" href="/chapters/ch-2" rel="noreferrer" style="color: white; margin-left: 16px;">Next</a>
+                    </section>
+                </main>
+            </body></html>`,
+        });
+    });
+
+    await page.goto('https://weebcentral.com/chapters/ch-1', { waitUntil: 'load' });
+    await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+    await page.addScriptTag({ path: SCRIPT_PATH });
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await btn.click();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+
+    await Promise.all([
+        page.waitForURL('https://weebcentral.com/chapters/ch-2'),
+        page.locator('#next-ch').click(),
+    ]);
+    await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+    await page.addScriptTag({ path: SCRIPT_PATH });
+
+    await expect(btn).toHaveAttribute('data-state', 'active');
+});

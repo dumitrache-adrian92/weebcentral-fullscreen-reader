@@ -12,15 +12,90 @@
 (function () {
     'use strict';
 
+    const HANDOFF_KEY = 'wc_fit_viewport_chapter_handoff';
+    const HANDOFF_MAX_AGE_MS = 30000;
+    const CHAPTER_PATH_RE = /^\/chapters\/.+/;
     const MIN_PAGE_AREA = 40000;
     const MIN_RENDERED_SIDE = 60;
     const MAX_PAGED_IMAGES = 2;
     const IMAGE_SCOPES = ['main img', '[role="main"] img', 'article img', 'img'];
     const DISALLOWED_DESCENDANTS = 'header, nav, footer, form, textarea, [id*="comment" i], [class*="comment" i]';
     const CHROME_ANCESTORS = 'header, nav, footer, aside, form, [id*="comment" i], [class*="comment" i]';
+    const OBSERVER_OPTIONS = {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class', 'style', 'hidden', 'src'],
+    };
 
-    let isEnabled = false;
+    function readAndClearHandoff() {
+        try {
+            const raw = sessionStorage.getItem(HANDOFF_KEY);
+            sessionStorage.removeItem(HANDOFF_KEY);
+            return raw ? JSON.parse(raw) : null;
+        } catch {
+            return null;
+        }
+    }
+
+    function writeHandoff(value) {
+        try {
+            if (value) {
+                sessionStorage.setItem(HANDOFF_KEY, JSON.stringify(value));
+            } else {
+                sessionStorage.removeItem(HANDOFF_KEY);
+            }
+        } catch {
+            // Storage may be blocked by privacy settings or extensions.
+        }
+    }
+
+    function syncChapterHandoff() {
+        if (isEnabled && CHAPTER_PATH_RE.test(location.pathname)) {
+            writeHandoff({ from: location.pathname });
+        } else {
+            writeHandoff(null);
+        }
+    }
+
+    function shouldCarryOverFromPreviousChapter() {
+        const handoff = readAndClearHandoff();
+        if (!handoff || !handoff.from || handoff.from === location.pathname) {
+            return false;
+        }
+        if (!CHAPTER_PATH_RE.test(location.pathname) || !CHAPTER_PATH_RE.test(handoff.from)) {
+            return false;
+        }
+
+        const navEntry = performance.getEntriesByType?.('navigation')?.[0];
+        if (navEntry && navEntry.type !== 'navigate') {
+            return false;
+        }
+
+        if (document.referrer) {
+            try {
+                const ref = new URL(document.referrer);
+                if (ref.origin === location.origin && ref.pathname === handoff.from) {
+                    return true;
+                }
+            } catch {
+                // Fall through to clicked-link target check below.
+            }
+        }
+
+        // Fallback when referrer is stripped by browser/extension privacy settings
+        return (
+            handoff.to === location.pathname &&
+            typeof handoff.ts === 'number' &&
+            Date.now() - handoff.ts <= HANDOFF_MAX_AGE_MS
+        );
+    }
+
+    let isEnabled = shouldCarryOverFromPreviousChapter();
     let isDisabledForMode = false;
+    if (isEnabled) {
+        syncChapterHandoff();
+    }
     let savedScrollY = null;
     let rafId = null;
     let activeContainer = null;
@@ -168,7 +243,9 @@
         if (!img || img.closest('#wc-fit-toggle-btn')) return null;
 
         const computed = window.getComputedStyle(img);
-        if (computed.display === 'none' || computed.visibility === 'hidden') return null;
+        if (computed.display === 'none' || computed.visibility === 'hidden' || computed.opacity === '0') {
+            return null;
+        }
 
         const rect = img.getBoundingClientRect();
         if (rect.width < MIN_RENDERED_SIDE || rect.height < MIN_RENDERED_SIDE) return null;
@@ -251,27 +328,6 @@
         return { status: 'active', container, pageImages };
     }
 
-    function clearMarkedElements() {
-        for (const el of activeAncestors) {
-            el.classList.remove('wc-fit-ancestor');
-        }
-        activeAncestors = [];
-
-        const prevMarked = document.querySelectorAll('.wc-fit-page-img, .wc-fit-page-slot, .wc-fit-page-group');
-        for (const el of prevMarked) {
-            el.classList.remove('wc-fit-page-img', 'wc-fit-page-slot', 'wc-fit-page-group');
-        }
-
-        if (activeContainer) {
-            activeContainer.classList.remove('wc-fit-active-reader', 'wc-fit-double');
-            activeContainer = null;
-        }
-        const strayContainers = document.querySelectorAll('.wc-fit-active-reader, .wc-fit-double');
-        for (const el of strayContainers) {
-            el.classList.remove('wc-fit-active-reader', 'wc-fit-double');
-        }
-    }
-
     function markAncestors(container) {
         let el = container.parentElement;
         while (el && el !== document.body && el !== document.documentElement) {
@@ -325,66 +381,83 @@
         }
     }
 
+    let observer = null;
+
+    function runWithoutObserver(fn) {
+        if (observer) observer.disconnect();
+        try {
+            return fn();
+        } finally {
+            if (observer) observer.observe(document.body, OBSERVER_OPTIONS);
+        }
+    }
+
     function markReader() {
-        const { status, container, pageImages } = findReaderState();
-        if (status === 'long-strip') {
-            isDisabledForMode = true;
-            clearMarkedElements();
-            document.documentElement.classList.remove('wc-fit-mode');
-            document.body.classList.remove('wc-fit-mode');
-            updateButton('long-strip');
-            return;
-        }
+        runWithoutObserver(() => {
+            // Temporarily clear our overrides so getComputedStyle reflects the site's true visibility
+            // (e.g. when the reader switches pages by hiding the active container via class/style).
+            const prevContainer = activeContainer;
+            const prevAncestors = activeAncestors;
+            const prevMarked = Array.from(
+                document.querySelectorAll('.wc-fit-page-img, .wc-fit-page-slot, .wc-fit-page-group'),
+            );
 
-        isDisabledForMode = false;
-        document.documentElement.classList.toggle('wc-fit-mode', isEnabled);
-        document.body.classList.toggle('wc-fit-mode', isEnabled);
-
-        if (!isEnabled) {
-            clearMarkedElements();
-            updateButton('off');
-            return;
-        }
-
-        if (status !== 'active' || !container) {
-            clearMarkedElements();
-            updateButton(status);
-            return;
-        }
-
-        const isDouble = pageImages.length >= 2;
-        const containerChanged = container !== activeContainer;
-
-        if (containerChanged) {
-            clearMarkedElements();
-            activeContainer = container;
-            container.classList.add('wc-fit-active-reader');
-            markAncestors(container);
-        } else {
-            // Re-sync image and wrapper marks in case HTMX updated elements in place
-            const prevMarked = document.querySelectorAll('.wc-fit-page-img, .wc-fit-page-slot, .wc-fit-page-group');
+            if (prevContainer) {
+                prevContainer.classList.remove('wc-fit-active-reader', 'wc-fit-double');
+            }
+            for (const el of prevAncestors) {
+                el.classList.remove('wc-fit-ancestor');
+            }
             for (const el of prevMarked) {
                 el.classList.remove('wc-fit-page-img', 'wc-fit-page-slot', 'wc-fit-page-group');
             }
-        }
 
-        container.classList.toggle('wc-fit-double', isDouble);
-        const childCounts = new Map();
-        for (const img of pageImages) {
-            img.classList.add('wc-fit-page-img');
-            let directChild = img;
-            while (directChild.parentElement && directChild.parentElement !== container) {
-                directChild = directChild.parentElement;
+            const { status, container, pageImages } = findReaderState();
+            if (status === 'long-strip') {
+                isDisabledForMode = true;
+                activeContainer = null;
+                activeAncestors = [];
+                document.documentElement.classList.remove('wc-fit-mode');
+                document.body.classList.remove('wc-fit-mode');
+                updateButton('long-strip');
+                return;
             }
-            if (directChild !== img && directChild.parentElement === container) {
-                childCounts.set(directChild, (childCounts.get(directChild) || 0) + 1);
-            }
-        }
-        for (const [child, count] of childCounts.entries()) {
-            child.classList.add(count > 1 ? 'wc-fit-page-group' : 'wc-fit-page-slot');
-        }
 
-        updateButton('active');
+            isDisabledForMode = false;
+            document.documentElement.classList.toggle('wc-fit-mode', isEnabled);
+            document.body.classList.toggle('wc-fit-mode', isEnabled);
+
+            if (!isEnabled || status !== 'active' || !container) {
+                activeContainer = null;
+                activeAncestors = [];
+                updateButton(!isEnabled ? 'off' : status);
+                return;
+            }
+
+            activeContainer = container;
+            activeAncestors = [];
+            container.classList.add('wc-fit-active-reader');
+            markAncestors(container);
+
+            const isDouble = pageImages.length >= 2;
+            container.classList.toggle('wc-fit-double', isDouble);
+            const childCounts = new Map();
+            for (const img of pageImages) {
+                img.classList.add('wc-fit-page-img');
+                let directChild = img;
+                while (directChild.parentElement && directChild.parentElement !== container) {
+                    directChild = directChild.parentElement;
+                }
+                if (directChild !== img && directChild.parentElement === container) {
+                    childCounts.set(directChild, (childCounts.get(directChild) || 0) + 1);
+                }
+            }
+            for (const [child, count] of childCounts.entries()) {
+                child.classList.add(count > 1 ? 'wc-fit-page-group' : 'wc-fit-page-slot');
+            }
+
+            updateButton('active');
+        });
     }
 
     function scheduleMarkReader() {
@@ -413,6 +486,7 @@
             savedScrollY = window.scrollY;
         }
         isEnabled = nextState;
+        syncChapterHandoff();
         applyState({ restoreScroll: !isEnabled });
     }
 
@@ -457,16 +531,55 @@
         }
     }, true);
 
-    // Catch HTMX page swaps and DOM changes (throttled via requestAnimationFrame)
-    const observer = new MutationObserver((mutations) => {
-        const hasExternalMutation = mutations.some((m) => m.target !== btn && !btn.contains(m.target));
-        if (hasExternalMutation) {
+    // Catch HTMX page swaps and class/style/hidden/src page flips
+    observer = new MutationObserver((mutations) => {
+        const externalMutations = mutations.filter((m) => m.target !== btn && !btn.contains(m.target));
+        if (!externalMutations.length) return;
+
+        const hasPageAttributeFlip = externalMutations.some(
+            (m) => m.type === 'attributes' && (
+                m.target instanceof HTMLImageElement ||
+                (activeContainer && (m.target === activeContainer || activeContainer.contains(m.target) || m.target.contains(activeContainer))) ||
+                (m.target instanceof Element && m.target.closest('main, [role="main"], article'))
+            ),
+        );
+
+        if (hasPageAttributeFlip) {
+            markReader();
+        } else {
             scheduleMarkReader();
         }
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, OBSERVER_OPTIONS);
 
-    document.addEventListener('htmx:afterSettle', scheduleMarkReader);
+    // Record target chapter on link clicks as a fallback if referrer is stripped
+    document.addEventListener('click', (e) => {
+        if (!isEnabled || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
+            return;
+        }
+        const link = e.target instanceof Element ? e.target.closest('a[href]') : null;
+        if (!link || link.target === '_blank') return;
+
+        let target;
+        try {
+            target = new URL(link.href, location.href);
+        } catch {
+            return;
+        }
+        if (
+            target.origin !== location.origin ||
+            !CHAPTER_PATH_RE.test(target.pathname) ||
+            target.pathname === location.pathname
+        ) {
+            return;
+        }
+        writeHandoff({ from: location.pathname, to: target.pathname, ts: Date.now() });
+    }, true);
+
+    document.addEventListener('htmx:afterSettle', () => {
+        syncChapterHandoff();
+        scheduleMarkReader();
+    });
     window.addEventListener('load', scheduleMarkReader);
 
     applyState();
