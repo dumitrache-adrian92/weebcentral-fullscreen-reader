@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Weeb Central - Paged Reader Fullscreen/Fit to Viewport
 // @namespace    https://weebcentral.com/
-// @version      1.1.0
+// @version      1.2.0
 // @description  Locks the active manga page to fullscreen/fits it to the browser viewport. Useful if you prefer reading in paged modes and want the manga pages to fit perfectly instead of having to scroll to fit. Press F to toggle, or Escape to exit.
 // @license      MIT
 // @homepageURL  https://github.com/dumitrache-adrian92/weebcentral-fullscreen-reader
