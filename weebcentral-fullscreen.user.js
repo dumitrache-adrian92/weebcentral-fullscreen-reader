@@ -14,7 +14,7 @@
 
     const HANDOFF_KEY = 'wc_fit_viewport_chapter_handoff';
     const HANDOFF_MAX_AGE_MS = 30000;
-    const CHAPTER_PATH_RE = /^\/chapters\/.+/;
+    const CHAPTER_PATH_RE = /^\/chapters\/[^/]+$/;
     const MIN_PAGE_AREA = 40000;
     const MIN_RENDERED_SIDE = 60;
     const MAX_PAGED_IMAGES = 2;
@@ -27,6 +27,10 @@
         attributes: true,
         attributeFilter: ['class', 'style', 'hidden', 'src'],
     };
+
+    function normalizePath(pathname) {
+        return pathname.replace(/\/+$/, '') || '/';
+    }
 
     function readAndClearHandoff() {
         try {
@@ -51,8 +55,9 @@
     }
 
     function syncChapterHandoff() {
-        if (isEnabled && CHAPTER_PATH_RE.test(location.pathname)) {
-            writeHandoff({ from: location.pathname });
+        const currentPath = normalizePath(location.pathname);
+        if (isEnabled && CHAPTER_PATH_RE.test(currentPath)) {
+            writeHandoff({ from: currentPath });
         } else {
             writeHandoff(null);
         }
@@ -60,10 +65,15 @@
 
     function shouldCarryOverFromPreviousChapter() {
         const handoff = readAndClearHandoff();
-        if (!handoff || !handoff.from || handoff.from === location.pathname) {
+        const currentPath = normalizePath(location.pathname);
+        if (!handoff || !handoff.from) {
             return false;
         }
-        if (!CHAPTER_PATH_RE.test(location.pathname) || !CHAPTER_PATH_RE.test(handoff.from)) {
+        const fromPath = normalizePath(handoff.from);
+        if (fromPath === currentPath) {
+            return false;
+        }
+        if (!CHAPTER_PATH_RE.test(currentPath) || !CHAPTER_PATH_RE.test(fromPath)) {
             return false;
         }
 
@@ -75,17 +85,18 @@
         if (document.referrer) {
             try {
                 const ref = new URL(document.referrer);
-                if (ref.origin === location.origin && ref.pathname === handoff.from) {
+                if (ref.origin === location.origin && normalizePath(ref.pathname) === fromPath) {
                     return true;
                 }
             } catch {
-                // Fall through to clicked-link target check below.
+                // Fall through to target handoff check below.
             }
         }
 
-        // Fallback when referrer is stripped by browser/extension privacy settings
+        // Fallback when referrer is stripped (e.g. Referrer-Policy: no-referrer/origin)
         return (
-            handoff.to === location.pathname &&
+            typeof handoff.to === 'string' &&
+            normalizePath(handoff.to) === currentPath &&
             typeof handoff.ts === 'number' &&
             Date.now() - handoff.ts <= HANDOFF_MAX_AGE_MS
         );
@@ -552,29 +563,57 @@
     });
     observer.observe(document.body, OBSERVER_OPTIONS);
 
-    // Record target chapter on link clicks as a fallback if referrer is stripped
+    function recordNavigationTarget(urlString, { clearOnOther = true } = {}) {
+        if (!isEnabled) return;
+        let target;
+        try {
+            target = new URL(urlString, location.href);
+        } catch {
+            return;
+        }
+        const currentPath = normalizePath(location.pathname);
+        const targetPath = normalizePath(target.pathname);
+        if (target.origin === location.origin && targetPath === currentPath) {
+            return;
+        }
+        if (target.origin === location.origin && CHAPTER_PATH_RE.test(targetPath)) {
+            writeHandoff({ from: currentPath, to: targetPath, ts: Date.now() });
+        } else if (clearOnOther) {
+            writeHandoff(null);
+        }
+    }
+
+    // Navigation API: catches button/keyboard/JS location changes, form submits, and reloads
+    if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+        window.navigation.addEventListener('navigate', (e) => {
+            if (!isEnabled || e.hashChange || e.downloadRequest !== null) return;
+            if (e.navigationType === 'reload' || e.navigationType === 'traverse') {
+                writeHandoff(null);
+                return;
+            }
+            if (e.destination?.url) {
+                recordNavigationTarget(e.destination.url);
+            }
+        });
+    }
+
+    // Fallback for browsers without Navigation API: record target on chapter link clicks
     document.addEventListener('click', (e) => {
         if (!isEnabled || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
             return;
         }
         const link = e.target instanceof Element ? e.target.closest('a[href]') : null;
         if (!link || link.target === '_blank') return;
-
-        let target;
-        try {
-            target = new URL(link.href, location.href);
-        } catch {
-            return;
-        }
-        if (
-            target.origin !== location.origin ||
-            !CHAPTER_PATH_RE.test(target.pathname) ||
-            target.pathname === location.pathname
-        ) {
-            return;
-        }
-        writeHandoff({ from: location.pathname, to: target.pathname, ts: Date.now() });
+        recordNavigationTarget(link.href);
     }, true);
+
+    // Record HTMX requests targeting another chapter without clearing on background XHRs
+    document.addEventListener('htmx:configRequest', (e) => {
+        const path = e.detail?.path;
+        if (isEnabled && typeof path === 'string') {
+            recordNavigationTarget(path, { clearOnOther: false });
+        }
+    });
 
     document.addEventListener('htmx:afterSettle', () => {
         syncChapterHandoff();

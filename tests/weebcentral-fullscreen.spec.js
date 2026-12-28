@@ -816,3 +816,43 @@ test('carries fit state across chapter navigation when referrer is stripped (lin
 
     await expect(btn).toHaveAttribute('data-state', 'active');
 });
+
+test('carries fit state across JS button navigation even when Referrer-Policy is no-referrer', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#0284c7', 'BTNNAV');
+    await page.route('https://weebcentral.com/**', (route) => {
+        const url = route.request().url();
+        const isCh1 = url.endsWith('/chapters/ch-1');
+        const body = isCh1
+            ? `<main><section id="reader">
+                <img src="${imgUrl}" width="800" height="1200" alt="Page">
+                <button id="next-btn" type="button" onclick="location.assign('/chapters/ch-2')">Next</button>
+              </section></main>`
+            : `<main><section id="reader">
+                <img src="${imgUrl}" width="800" height="1200" alt="Page">
+              </section></main>`;
+        route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            headers: { 'Referrer-Policy': 'no-referrer' },
+            body: `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"></head><body>${body}</body></html>`,
+        });
+    });
+
+    await page.goto('https://weebcentral.com/chapters/ch-1', { waitUntil: 'load' });
+    await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+    await page.addScriptTag({ path: SCRIPT_PATH });
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await btn.click();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+
+    await Promise.all([
+        page.waitForURL('https://weebcentral.com/chapters/ch-2'),
+        page.locator('#next-btn').click(),
+    ]);
+    await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+    await page.addScriptTag({ path: SCRIPT_PATH });
+
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await expect(page.locator('#reader')).toHaveClass(/wc-fit-active-reader/);
+});
