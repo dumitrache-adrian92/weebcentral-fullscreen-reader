@@ -169,20 +169,9 @@
       opacity: 0.9;
     }
 
-    #wc-fit-toggle-btn:disabled,
+    #wc-fit-toggle-btn[hidden],
     #wc-fit-toggle-btn[data-state="long-strip"] {
-      background: rgba(63, 63, 70, 0.85);
-      color: #d4d4d8;
-      border-color: rgba(161, 161, 170, 0.45);
-      opacity: 0.65;
-      cursor: not-allowed;
-    }
-
-    #wc-fit-toggle-btn:disabled:hover,
-    #wc-fit-toggle-btn[data-state="long-strip"]:hover {
-      opacity: 0.75;
-      background: rgba(63, 63, 70, 0.85);
-      transform: none;
+      display: none !important;
     }
   `;
     (document.head || document.documentElement).appendChild(style);
@@ -323,17 +312,19 @@
 
     function updateButton(state) {
         if (state === 'long-strip') {
+            btn.hidden = true;
             btn.disabled = true;
+            btn.setAttribute('aria-hidden', 'true');
             btn.setAttribute('aria-disabled', 'true');
             btn.setAttribute('aria-pressed', 'false');
             btn.classList.remove('active');
             btn.dataset.state = 'long-strip';
-            btn.textContent = 'Fit Viewport: Paged Only';
-            btn.title = 'Disabled in webtoon / long-strip scroll mode';
             return;
         }
 
+        btn.hidden = false;
         btn.disabled = false;
+        btn.removeAttribute('aria-hidden');
         btn.removeAttribute('aria-disabled');
         btn.removeAttribute('title');
         btn.setAttribute('aria-pressed', String(isEnabled));

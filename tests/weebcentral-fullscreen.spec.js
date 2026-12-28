@@ -295,7 +295,7 @@ test('falls back when <main> is missing and avoids sections containing <nav>', a
     expect(result.innerActive).toBe(true);
 });
 
-test('disables feature in webtoon/long-strip chapters and blocks toggling', async ({ page }) => {
+test('hides toggle and disables feature in webtoon/long-strip chapters', async ({ page }) => {
     const p = (label) => svgPage(800, 1200, '#64748b', label);
     await setupPage(page, `
         <main>
@@ -308,11 +308,12 @@ test('disables feature in webtoon/long-strip chapters and blocks toggling', asyn
     `, { enabled: true });
 
     const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toBeHidden();
     await expect(btn).toBeDisabled();
+    await expect(btn).toHaveAttribute('aria-hidden', 'true');
     await expect(btn).toHaveAttribute('aria-disabled', 'true');
     await expect(btn).toHaveAttribute('aria-pressed', 'false');
     await expect(btn).toHaveAttribute('data-state', 'long-strip');
-    await expect(btn).toHaveText('Fit Viewport: Paged Only');
 
     const state = await page.evaluate(() => ({
         readerActive: document.querySelector('#strip-reader').classList.contains('wc-fit-active-reader'),
@@ -329,13 +330,13 @@ test('disables feature in webtoon/long-strip chapters and blocks toggling', asyn
 
     // Keyboard toggle is ignored while disabled
     await page.keyboard.press('f');
-    await expect(btn).toBeDisabled();
+    await expect(btn).toBeHidden();
     await expect(btn).toHaveAttribute('data-state', 'long-strip');
     const saved = await page.evaluate(() => window.localStorage.getItem('wc_fit_viewport_enabled'));
     expect(saved).toBe('true');
 });
 
-test('disables feature when long-strip pages are wrapped in separate sections', async ({ page }) => {
+test('hides toggle when long-strip pages are wrapped in separate sections', async ({ page }) => {
     const p = (label) => svgPage(800, 1200, '#475569', label);
     await setupPage(page, `
         <main>
@@ -346,13 +347,13 @@ test('disables feature when long-strip pages are wrapped in separate sections', 
     `, { enabled: false });
 
     const btn = page.locator('#wc-fit-toggle-btn');
-    await expect(btn).toBeDisabled();
+    await expect(btn).toBeHidden();
     await expect(btn).toHaveAttribute('data-state', 'long-strip');
     const anyActive = await page.evaluate(() => document.querySelectorAll('.wc-fit-active-reader').length);
     expect(anyActive).toBe(0);
 });
 
-test('re-enables when switching from long-strip to paged mode and disables again on switch back', async ({ page }) => {
+test('shows toggle when switching from long-strip to paged mode and hides again on switch back', async ({ page }) => {
     const p = (label) => svgPage(800, 1200, '#2563eb', label);
     await setupPage(page, `
         <main id="host">
@@ -365,7 +366,7 @@ test('re-enables when switching from long-strip to paged mode and disables again
     `, { enabled: false });
 
     const btn = page.locator('#wc-fit-toggle-btn');
-    await expect(btn).toBeDisabled();
+    await expect(btn).toBeHidden();
     await expect(btn).toHaveAttribute('data-state', 'long-strip');
 
     // Switch to single-page mode
@@ -377,13 +378,14 @@ test('re-enables when switching from long-strip to paged mode and disables again
         document.dispatchEvent(new Event('htmx:afterSettle'));
     }, p('1'));
 
+    await expect(btn).toBeVisible();
     await expect(btn).toBeEnabled();
     await expect(btn).toHaveAttribute('data-state', 'off');
     await btn.click();
     await expect(btn).toHaveAttribute('data-state', 'active');
     await expect(page.locator('#single')).toHaveClass(/wc-fit-active-reader/);
 
-    // Switch back to long-strip while enabled -> feature disables without clearing saved preference
+    // Switch back to long-strip while enabled -> hides toggle and disables without clearing saved preference
     await page.evaluate(async (url) => {
         const host = document.querySelector('#host');
         host.innerHTML = `
@@ -399,7 +401,7 @@ test('re-enables when switching from long-strip to paged mode and disables again
         document.dispatchEvent(new Event('htmx:afterSettle'));
     }, p('2'));
 
-    await expect(btn).toBeDisabled();
+    await expect(btn).toBeHidden();
     await expect(btn).toHaveAttribute('data-state', 'long-strip');
     const saved = await page.evaluate(() => window.localStorage.getItem('wc_fit_viewport_enabled'));
     expect(saved).toBe('true');
