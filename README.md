@@ -18,7 +18,7 @@ Requires Node.js and Playwright's Chromium browser.
 
 ```bash
 npm install
-npx playwright install chromium   # if not already installed
+npx playwright install chromium
 npm run test:all
 ```
 
