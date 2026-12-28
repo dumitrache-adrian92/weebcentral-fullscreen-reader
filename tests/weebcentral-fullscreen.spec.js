@@ -1,0 +1,446 @@
+import path from 'node:path';
+import { test, expect } from '@playwright/test';
+
+const SCRIPT_PATH = path.resolve(import.meta.dirname, '..', 'weebcentral-fullscreen.user.js');
+
+function svgPage(width, height, fill = '#4f46e5', label = 'PAGE') {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+        <rect width="100%" height="100%" fill="${fill}"/>
+        <text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#fff" font-size="48" font-family="sans-serif">${label}</text>
+    </svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+const TEST_URL = 'https://weebcentral.com/chapters/test-chapter';
+
+async function setupPage(page, html, { enabled = false, blockStorage = false } = {}) {
+    await page.route(TEST_URL, (route) => {
+        route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><meta charset="utf-8"></head><body>${html}</body></html>`,
+        });
+    });
+
+    await page.addInitScript(({ enabled, blockStorage }) => {
+        if (blockStorage) {
+            const fail = () => {
+                throw new DOMException('Blocked', 'SecurityError');
+            };
+            Object.defineProperty(window, 'localStorage', {
+                configurable: true,
+                get: fail,
+            });
+        } else if (enabled) {
+            window.localStorage.setItem('wc_fit_viewport_enabled', 'true');
+        } else {
+            window.localStorage.removeItem('wc_fit_viewport_enabled');
+        }
+    }, { enabled, blockStorage });
+
+    await page.goto(TEST_URL, { waitUntil: 'load' });
+    await page.waitForFunction(() =>
+        Array.from(document.images).every((img) => img.complete),
+    );
+    await page.addScriptTag({ path: SCRIPT_PATH });
+}
+
+test('single-page mode fits manga page to viewport and covers screen', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#2563eb', 'SINGLE');
+    await setupPage(page, `
+        <header style="height: 80px; position: sticky; top: 0; z-index: 100; background: red;">Header</header>
+        <main style="padding: 20px;">
+            <section id="reader">
+                <img id="page-1" src="${imgUrl}" style="width: 800px; height: 1200px;" alt="Page 1">
+            </section>
+        </main>
+        <footer style="height: 200px;">Footer</footer>
+    `);
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toBeVisible();
+    await expect(btn).toHaveAttribute('type', 'button');
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
+    await expect(btn).toHaveAttribute('data-state', 'off');
+
+    await btn.click();
+
+    await expect(btn).toHaveAttribute('aria-pressed', 'true');
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await expect(btn).toContainText('ON');
+
+    const metrics = await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const reader = document.querySelector('#reader');
+        const img = document.querySelector('#page-1');
+        const rRect = reader.getBoundingClientRect();
+        const iRect = img.getBoundingClientRect();
+        const centerHit = document.elementFromPoint(vw / 2, vh / 2);
+        const btnRect = document.querySelector('#wc-fit-toggle-btn').getBoundingClientRect();
+        const btnHit = document.elementFromPoint(btnRect.left + btnRect.width / 2, btnRect.top + btnRect.height / 2);
+        return {
+            vw,
+            vh,
+            rRect: { w: rRect.width, h: rRect.height, top: rRect.top, left: rRect.left },
+            iRect: { w: iRect.width, h: iRect.height, top: iRect.top, bottom: iRect.bottom, left: iRect.left, right: iRect.right },
+            centerTag: centerHit?.id,
+            btnHitId: btnHit?.id,
+            bodyOverflow: getComputedStyle(document.body).overflow,
+            bg: getComputedStyle(reader).backgroundColor,
+        };
+    });
+
+    expect(metrics.rRect.w).toBe(metrics.vw);
+    expect(metrics.rRect.h).toBe(metrics.vh);
+    expect(metrics.iRect.top).toBeGreaterThanOrEqual(0);
+    expect(metrics.iRect.left).toBeGreaterThanOrEqual(0);
+    expect(metrics.iRect.bottom).toBeLessThanOrEqual(metrics.vh + 0.5);
+    expect(metrics.iRect.right).toBeLessThanOrEqual(metrics.vw + 0.5);
+    // 800x1200 portrait at 1280x720 -> height 720, width 480
+    expect(Math.round(metrics.iRect.h)).toBe(720);
+    expect(Math.round(metrics.iRect.w)).toBe(480);
+    expect(metrics.centerTag).toBe('page-1');
+    expect(metrics.btnHitId).toBe('wc-fit-toggle-btn');
+    expect(metrics.bodyOverflow).toBe('hidden');
+    expect(metrics.bg).toBe('rgb(11, 11, 13)');
+});
+
+test('ignores tiny icons and hidden images when determining single vs double page', async ({ page }) => {
+    const pageUrl = svgPage(800, 1200, '#059669', 'ONLY');
+    const iconUrl = svgPage(32, 32, '#f59e0b', 'I');
+    const hiddenUrl = svgPage(800, 1200, '#dc2626', 'HIDDEN');
+
+    await setupPage(page, `
+        <main>
+            <section id="reader">
+                <img id="icon" src="${iconUrl}" width="32" height="32" alt="icon">
+                <img id="page-1" src="${pageUrl}" width="800" height="1200" alt="page">
+                <img id="hidden" src="${hiddenUrl}" style="display: none;" alt="hidden">
+            </section>
+        </main>
+    `, { enabled: true });
+
+    const state = await page.evaluate(() => ({
+        isDouble: document.querySelector('#reader').classList.contains('wc-fit-double'),
+        pageMarked: document.querySelector('#page-1').classList.contains('wc-fit-page-img'),
+        iconMarked: document.querySelector('#icon').classList.contains('wc-fit-page-img'),
+        hiddenMarked: document.querySelector('#hidden').classList.contains('wc-fit-page-img'),
+    }));
+
+    expect(state.isDouble).toBe(false);
+    expect(state.pageMarked).toBe(true);
+    expect(state.iconMarked).toBe(false);
+    expect(state.hiddenMarked).toBe(false);
+});
+
+test('double-page sibling images fit side by side within 50vw each', async ({ page }) => {
+    const leftUrl = svgPage(1000, 1000, '#7c3aed', 'L');
+    const rightUrl = svgPage(1000, 1000, '#db2777', 'R');
+
+    await setupPage(page, `
+        <main>
+            <section id="reader">
+                <img id="p1" src="${leftUrl}" width="1000" height="1000" alt="Left">
+                <img id="p2" src="${rightUrl}" width="1000" height="1000" alt="Right">
+            </section>
+        </main>
+    `, { enabled: true });
+
+    const metrics = await page.evaluate(() => {
+        const reader = document.querySelector('#reader');
+        const r1 = document.querySelector('#p1').getBoundingClientRect();
+        const r2 = document.querySelector('#p2').getBoundingClientRect();
+        return {
+            isDouble: reader.classList.contains('wc-fit-double'),
+            vw: window.innerWidth,
+            vh: window.innerHeight,
+            r1: { l: r1.left, r: r1.right, t: r1.top, b: r1.bottom, w: r1.width, h: r1.height },
+            r2: { l: r2.left, r: r2.right, t: r2.top, b: r2.bottom, w: r2.width, h: r2.height },
+        };
+    });
+
+    expect(metrics.isDouble).toBe(true);
+    expect(metrics.r1.w).toBeLessThanOrEqual(metrics.vw / 2 + 0.5);
+    expect(metrics.r2.w).toBeLessThanOrEqual(metrics.vw / 2 + 0.5);
+    expect(metrics.r1.r).toBeLessThanOrEqual(metrics.r2.l + 0.5);
+    expect(metrics.r1.l).toBeGreaterThanOrEqual(0);
+    expect(metrics.r2.r).toBeLessThanOrEqual(metrics.vw + 0.5);
+    expect(metrics.r1.b).toBeLessThanOrEqual(metrics.vh + 0.5);
+    expect(metrics.r2.b).toBeLessThanOrEqual(metrics.vh + 0.5);
+});
+
+test('double-page wrapped in <a> elements fits side by side without clipping', async ({ page }) => {
+    const leftUrl = svgPage(1000, 1000, '#0284c7', 'L');
+    const rightUrl = svgPage(1000, 1000, '#0d9488', 'R');
+
+    await setupPage(page, `
+        <main>
+            <section id="reader">
+                <a href="#prev"><img id="p1" src="${leftUrl}" width="1000" height="1000" alt="Left"></a>
+                <a href="#next"><img id="p2" src="${rightUrl}" width="1000" height="1000" alt="Right"></a>
+            </section>
+        </main>
+    `, { enabled: true });
+
+    const metrics = await page.evaluate(() => {
+        const reader = document.querySelector('#reader');
+        const r1 = document.querySelector('#p1').getBoundingClientRect();
+        const r2 = document.querySelector('#p2').getBoundingClientRect();
+        return {
+            isDouble: reader.classList.contains('wc-fit-double'),
+            slotCount: document.querySelectorAll('.wc-fit-page-slot').length,
+            vw: window.innerWidth,
+            vh: window.innerHeight,
+            r1: { l: r1.left, r: r1.right, w: r1.width, b: r1.bottom },
+            r2: { l: r2.left, r: r2.right, w: r2.width, b: r2.bottom },
+        };
+    });
+
+    expect(metrics.isDouble).toBe(true);
+    expect(metrics.slotCount).toBe(2);
+    expect(metrics.r1.w).toBeLessThanOrEqual(metrics.vw / 2 + 0.5);
+    expect(metrics.r2.w).toBeLessThanOrEqual(metrics.vw / 2 + 0.5);
+    expect(metrics.r1.r).toBeLessThanOrEqual(metrics.r2.l + 0.5);
+    expect(metrics.r2.r).toBeLessThanOrEqual(metrics.vw + 0.5);
+});
+
+test('double-page nested inside a single group wrapper stays full width side by side', async ({ page }) => {
+    const leftUrl = svgPage(900, 1200, '#9333ea', 'L');
+    const rightUrl = svgPage(900, 1200, '#e11d48', 'R');
+
+    await setupPage(page, `
+        <main>
+            <section id="reader">
+                <div class="pair">
+                    <img id="p1" src="${leftUrl}" width="900" height="1200" alt="Left">
+                    <img id="p2" src="${rightUrl}" width="900" height="1200" alt="Right">
+                </div>
+            </section>
+        </main>
+    `, { enabled: true });
+
+    const metrics = await page.evaluate(() => {
+        const pair = document.querySelector('.pair');
+        const r1 = document.querySelector('#p1').getBoundingClientRect();
+        const r2 = document.querySelector('#p2').getBoundingClientRect();
+        return {
+            hasGroup: pair.classList.contains('wc-fit-page-group'),
+            hasSlot: pair.classList.contains('wc-fit-page-slot'),
+            r1: { w: r1.width, h: r1.height, r: r1.right },
+            r2: { w: r2.width, h: r2.height, l: r2.left },
+        };
+    });
+
+    expect(metrics.hasGroup).toBe(true);
+    expect(metrics.hasSlot).toBe(false);
+    // 900x1200 at 720px tall -> 540px wide each (would shrink if wrongly capped at 50vw for the whole group)
+    expect(Math.round(metrics.r1.w)).toBe(540);
+    expect(Math.round(metrics.r2.w)).toBe(540);
+    expect(metrics.r1.r).toBeLessThanOrEqual(metrics.r2.l + 0.5);
+});
+
+test('overcomes ancestor stacking-context and transform traps', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#16a34a', 'SAFE');
+    await setupPage(page, `
+        <header style="position: fixed; top: 0; left: 0; right: 0; height: 80px; z-index: 500; background: orange;">Top</header>
+        <main id="trap-main" style="position: relative; z-index: 1; transform: translateZ(0); isolation: isolate; filter: brightness(1);">
+            <section id="reader">
+                <img id="page-1" src="${imgUrl}" width="800" height="1200" alt="Page">
+            </section>
+        </main>
+    `, { enabled: true });
+
+    const metrics = await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const reader = document.querySelector('#reader');
+        const main = document.querySelector('#trap-main');
+        const rRect = reader.getBoundingClientRect();
+        return {
+            vw,
+            vh,
+            rRect: { top: rRect.top, left: rRect.left, w: rRect.width, h: rRect.height },
+            centerHitId: document.elementFromPoint(vw / 2, vh / 2)?.id,
+            topHitTag: document.elementFromPoint(vw / 2, 10)?.tagName,
+            ancestorMarked: main.classList.contains('wc-fit-ancestor'),
+        };
+    });
+
+    expect(metrics.ancestorMarked).toBe(true);
+    expect(metrics.rRect).toEqual({ top: 0, left: 0, w: metrics.vw, h: metrics.vh });
+    expect(metrics.centerHitId).toBe('page-1');
+    expect(metrics.topHitTag).not.toBe('HEADER');
+});
+
+test('falls back when <main> is missing and avoids sections containing <nav>', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#0ea5e9', 'FALLBACK');
+    await setupPage(page, `
+        <div role="main">
+            <section id="outer-with-chrome">
+                <nav><a href="#prev">Prev</a></nav>
+                <div id="inner-pages">
+                    <img id="page-1" src="${imgUrl}" width="800" height="1200" alt="Page">
+                </div>
+            </section>
+        </div>
+    `, { enabled: true });
+
+    const result = await page.evaluate(() => ({
+        outerActive: document.querySelector('#outer-with-chrome').classList.contains('wc-fit-active-reader'),
+        innerActive: document.querySelector('#inner-pages').classList.contains('wc-fit-active-reader'),
+    }));
+
+    expect(result.outerActive).toBe(false);
+    expect(result.innerActive).toBe(true);
+});
+
+test('detects long-strip chapters and avoids compressing pages horizontally', async ({ page }) => {
+    const p = (label) => svgPage(800, 1200, '#64748b', label);
+    await setupPage(page, `
+        <main>
+            <section id="strip-reader">
+                <img src="${p('1')}" width="800" height="1200" alt="1">
+                <img src="${p('2')}" width="800" height="1200" alt="2">
+                <img src="${p('3')}" width="800" height="1200" alt="3">
+            </section>
+        </main>
+    `, { enabled: true });
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toHaveAttribute('data-state', 'long-strip');
+    await expect(btn).toContainText('Paged Only');
+    const isActive = await page.evaluate(() =>
+        document.querySelector('#strip-reader').classList.contains('wc-fit-active-reader'),
+    );
+    expect(isActive).toBe(false);
+});
+
+test('updates on HTMX swap and clears stale state when reader disappears', async ({ page }) => {
+    const singleUrl = svgPage(800, 1200, '#2563eb', 'ONE');
+    const doubleUrl = svgPage(900, 1000, '#db2777', 'TWO');
+
+    await setupPage(page, `
+        <main id="host">
+            <section id="reader-1">
+                <img src="${singleUrl}" width="800" height="1200" alt="Page 1">
+            </section>
+        </main>
+    `, { enabled: true });
+
+    await expect(page.locator('#reader-1')).toHaveClass(/wc-fit-active-reader/);
+
+    // Simulate HTMX replacing the reader with a double-page spread
+    await page.evaluate(async (url) => {
+        const host = document.querySelector('#host');
+        host.innerHTML = `
+            <section id="reader-2">
+                <img src="${url}" width="900" height="1000" alt="L">
+                <img src="${url}" width="900" height="1000" alt="R">
+            </section>
+        `;
+        await Promise.all(Array.from(host.querySelectorAll('img')).map((img) =>
+            img.complete ? Promise.resolve() : new Promise((res) => { img.onload = res; }),
+        ));
+        document.dispatchEvent(new Event('htmx:afterSettle'));
+    }, doubleUrl);
+
+    await expect(page.locator('#reader-2')).toHaveClass(/wc-fit-active-reader/);
+    await expect(page.locator('#reader-2')).toHaveClass(/wc-fit-double/);
+
+    // Simulate reader disappearing completely
+    await page.evaluate(() => {
+        document.querySelector('#host').innerHTML = '<p>Loading next chapter...</p>';
+        document.dispatchEvent(new Event('htmx:afterSettle'));
+    });
+
+    await expect(page.locator('#wc-fit-toggle-btn')).toHaveAttribute('data-state', 'waiting');
+    const overflow = await page.evaluate(() => getComputedStyle(document.body).overflow);
+    expect(overflow).not.toBe('hidden');
+});
+
+test('keyboard shortcuts respect inputs, contentEditable, modifiers, repeat, and Escape', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#4f46e5', 'KEYS');
+    await setupPage(page, `
+        <main>
+            <input id="text-input" type="text">
+            <div id="editable" contenteditable="true">edit</div>
+            <section id="reader">
+                <img src="${imgUrl}" width="800" height="1200" alt="Page">
+            </section>
+        </main>
+    `);
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+
+    // Ignored inside input
+    await page.locator('#text-input').focus();
+    await page.keyboard.press('f');
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
+
+    // Ignored inside contentEditable
+    await page.locator('#editable').focus();
+    await page.keyboard.press('f');
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
+
+    // Blur and test modifiers
+    await page.evaluate(() => document.activeElement.blur());
+    await page.keyboard.press('Control+f');
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
+
+    // Ignored on repeat
+    await page.evaluate(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', repeat: true }));
+    });
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
+
+    // Regular F toggles ON
+    await page.keyboard.press('f');
+    await expect(btn).toHaveAttribute('aria-pressed', 'true');
+
+    // Escape exits
+    await page.keyboard.press('Escape');
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
+});
+
+test('preserves scroll position across toggling fit mode on and off', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#0f766e', 'SCROLL');
+    await setupPage(page, `
+        <div style="height: 600px;">Top spacer</div>
+        <main>
+            <section id="reader">
+                <img src="${imgUrl}" width="800" height="1200" alt="Page">
+            </section>
+        </main>
+        <div style="height: 1000px;">Bottom spacer</div>
+    `);
+
+    await page.evaluate(() => window.scrollTo(0, 420));
+    await page.waitForFunction(() => Math.round(window.scrollY) === 420);
+
+    await page.locator('#wc-fit-toggle-btn').click();
+    await expect(page.locator('#wc-fit-toggle-btn')).toHaveAttribute('data-state', 'active');
+    const whileOn = await page.evaluate(() => window.scrollY);
+    expect(whileOn).toBe(0);
+
+    await page.locator('#wc-fit-toggle-btn').click();
+    await expect(page.locator('#wc-fit-toggle-btn')).toHaveAttribute('data-state', 'off');
+    await page.waitForFunction(() => Math.round(window.scrollY) === 420);
+});
+
+test('works safely when localStorage throws SecurityError', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#334155', 'NOSTORAGE');
+    await setupPage(page, `
+        <main>
+            <section id="reader">
+                <img src="${imgUrl}" width="800" height="1200" alt="Page">
+            </section>
+        </main>
+    `, { blockStorage: true });
+
+    const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
+    await btn.click();
+    await expect(btn).toHaveAttribute('aria-pressed', 'true');
+    await expect(btn).toHaveAttribute('data-state', 'active');
+});
