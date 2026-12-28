@@ -22,4 +22,4 @@ npx playwright install chromium
 npm run test:all
 ```
 
-Tests live in `tests/` and inject the raw `weebcentral-fullscreen.user.js` directly into realistic HTML fixtures (single-page, double-page variants, stacking-context traps, HTMX swaps, missing `<main>`, long-strip detection, keyboard handling, scroll restoration, and blocked `localStorage`).
+Tests live in `tests/` and inject the raw `weebcentral-fullscreen.user.js` directly into realistic HTML fixtures (single-page, double-page and nested wrapper variants, stacking-context and containing-block traps, HTMX swaps, missing `<main>`, long-strip detection, page-flip tracking, chapter-to-chapter handoff, keyboard handling, scroll restoration, duplicate injection, and blocked `sessionStorage`).
