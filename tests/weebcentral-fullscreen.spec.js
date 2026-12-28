@@ -13,7 +13,7 @@ function svgPage(width, height, fill = '#4f46e5', label = 'PAGE') {
 
 const TEST_URL = 'https://weebcentral.com/chapters/test-chapter';
 
-async function setupPage(page, html, { enabled = false, blockStorage = false } = {}) {
+async function setupPage(page, html, { enabled = false } = {}) {
     await page.route(TEST_URL, (route) => {
         route.fulfill({
             status: 200,
@@ -22,27 +22,18 @@ async function setupPage(page, html, { enabled = false, blockStorage = false } =
         });
     });
 
-    await page.addInitScript(({ enabled, blockStorage }) => {
-        if (blockStorage) {
-            const fail = () => {
-                throw new DOMException('Blocked', 'SecurityError');
-            };
-            Object.defineProperty(window, 'localStorage', {
-                configurable: true,
-                get: fail,
-            });
-        } else if (enabled) {
-            window.localStorage.setItem('wc_fit_viewport_enabled', 'true');
-        } else {
-            window.localStorage.removeItem('wc_fit_viewport_enabled');
-        }
-    }, { enabled, blockStorage });
-
     await page.goto(TEST_URL, { waitUntil: 'load' });
     await page.waitForFunction(() =>
         Array.from(document.images).every((img) => img.complete),
     );
     await page.addScriptTag({ path: SCRIPT_PATH });
+
+    if (enabled) {
+        const btn = page.locator('#wc-fit-toggle-btn');
+        if (await btn.isVisible()) {
+            await btn.click();
+        }
+    }
 }
 
 test('single-page mode fits manga page to viewport and covers screen', async ({ page }) => {
@@ -332,8 +323,6 @@ test('hides toggle and disables feature in webtoon/long-strip chapters', async (
     await page.keyboard.press('f');
     await expect(btn).toBeHidden();
     await expect(btn).toHaveAttribute('data-state', 'long-strip');
-    const saved = await page.evaluate(() => window.localStorage.getItem('wc_fit_viewport_enabled'));
-    expect(saved).toBe('true');
 });
 
 test('hides toggle when long-strip pages are wrapped in separate sections', async ({ page }) => {
@@ -385,7 +374,7 @@ test('shows toggle when switching from long-strip to paged mode and hides again 
     await expect(btn).toHaveAttribute('data-state', 'active');
     await expect(page.locator('#single')).toHaveClass(/wc-fit-active-reader/);
 
-    // Switch back to long-strip while enabled -> hides toggle and disables without clearing saved preference
+    // Switch back to long-strip while enabled -> hides toggle and disables fit mode
     await page.evaluate(async (url) => {
         const host = document.querySelector('#host');
         host.innerHTML = `
@@ -403,8 +392,19 @@ test('shows toggle when switching from long-strip to paged mode and hides again 
 
     await expect(btn).toBeHidden();
     await expect(btn).toHaveAttribute('data-state', 'long-strip');
-    const saved = await page.evaluate(() => window.localStorage.getItem('wc_fit_viewport_enabled'));
-    expect(saved).toBe('true');
+
+    // Switch back to paged mode -> keeps current in-session enabled state
+    await page.evaluate(async (url) => {
+        const host = document.querySelector('#host');
+        host.innerHTML = `<section id="single-2"><img src="${url}" width="800" height="1200" alt="1"></section>`;
+        const img = host.querySelector('img');
+        if (!img.complete) await new Promise((res) => { img.onload = res; });
+        document.dispatchEvent(new Event('htmx:afterSettle'));
+    }, p('1'));
+
+    await expect(btn).toBeVisible();
+    await expect(btn).toHaveAttribute('data-state', 'active');
+    await expect(page.locator('#single-2')).toHaveClass(/wc-fit-active-reader/);
 });
 
 test('updates on HTMX swap and clears stale state when reader disappears', async ({ page }) => {
@@ -519,19 +519,43 @@ test('preserves scroll position across toggling fit mode on and off', async ({ p
     await page.waitForFunction(() => Math.round(window.scrollY) === 420);
 });
 
-test('works safely when localStorage throws SecurityError', async ({ page }) => {
-    const imgUrl = svgPage(800, 1200, '#334155', 'NOSTORAGE');
-    await setupPage(page, `
-        <main>
-            <section id="reader">
-                <img src="${imgUrl}" width="800" height="1200" alt="Page">
-            </section>
-        </main>
-    `, { blockStorage: true });
+test('always starts off on load even if localStorage has a previous true value', async ({ page }) => {
+    const imgUrl = svgPage(800, 1200, '#334155', 'OFF');
+    await page.route(TEST_URL, (route) => {
+        route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><meta charset="utf-8"></head><body>
+                <main>
+                    <section id="reader">
+                        <img src="${imgUrl}" width="800" height="1200" alt="Page">
+                    </section>
+                </main>
+            </body></html>`,
+        });
+    });
+    await page.addInitScript(() => {
+        window.localStorage.setItem('wc_fit_viewport_enabled', 'true');
+    });
+
+    await page.goto(TEST_URL, { waitUntil: 'load' });
+    await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+    await page.addScriptTag({ path: SCRIPT_PATH });
 
     const btn = page.locator('#wc-fit-toggle-btn');
+    await expect(btn).toBeVisible();
     await expect(btn).toHaveAttribute('aria-pressed', 'false');
+    await expect(btn).toHaveAttribute('data-state', 'off');
+    await expect(page.locator('#reader')).not.toHaveClass(/wc-fit-active-reader/);
+
+    // Toggling ON works for the current page without re-enabling on reload
     await btn.click();
-    await expect(btn).toHaveAttribute('aria-pressed', 'true');
     await expect(btn).toHaveAttribute('data-state', 'active');
+
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForFunction(() => Array.from(document.images).every((img) => img.complete));
+    await page.addScriptTag({ path: SCRIPT_PATH });
+
+    await expect(btn).toHaveAttribute('aria-pressed', 'false');
+    await expect(btn).toHaveAttribute('data-state', 'off');
 });

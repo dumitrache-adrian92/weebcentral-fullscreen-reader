@@ -12,7 +12,6 @@
 (function () {
     'use strict';
 
-    const STORAGE_KEY = 'wc_fit_viewport_enabled';
     const MIN_PAGE_AREA = 40000;
     const MIN_RENDERED_SIDE = 60;
     const MAX_PAGED_IMAGES = 2;
@@ -20,23 +19,7 @@
     const DISALLOWED_DESCENDANTS = 'header, nav, footer, form, textarea, [id*="comment" i], [class*="comment" i]';
     const CHROME_ANCESTORS = 'header, nav, footer, aside, form, [id*="comment" i], [class*="comment" i]';
 
-    function readEnabled() {
-        try {
-            return localStorage.getItem(STORAGE_KEY) === 'true';
-        } catch {
-            return false;
-        }
-    }
-
-    function writeEnabled(value) {
-        try {
-            localStorage.setItem(STORAGE_KEY, String(value));
-        } catch {
-            // Storage may be blocked by privacy settings or extensions.
-        }
-    }
-
-    let isEnabled = readEnabled();
+    let isEnabled = false;
     let isDisabledForMode = false;
     let savedScrollY = null;
     let rafId = null;
@@ -430,7 +413,6 @@
             savedScrollY = window.scrollY;
         }
         isEnabled = nextState;
-        writeEnabled(isEnabled);
         applyState({ restoreScroll: !isEnabled });
     }
 
